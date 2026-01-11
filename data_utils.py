@@ -2,11 +2,101 @@ import os
 import tempfile
 import subprocess
 import pandas as pd
+import random
 from Bio import SeqIO
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.trainers import WordLevelTrainer
 from tokenizers.pre_tokenizers import WhitespaceSplit
+
+def exchange_segments(dna_sequence, segment_length=24, num_exchanges=8):
+    """
+    Implements the Positive-Promoter-Shuffled strategy:
+    Divides sequence into segments and shuffles specific ones.
+    See paper section 2.1.1.
+    """
+    segments = [dna_sequence[i:i + segment_length] for i in range(0, len(dna_sequence), segment_length)]
+    # Ensure we don't crash if sequence is slightly shorter/longer, though expected is 600
+    if len(segments) < num_exchanges:
+        return dna_sequence # Fallback or raise error
+
+    # Select and shuffle segments
+    indices = random.sample(range(len(segments)), num_exchanges)
+    shuffled_segments = [segments[i] for i in indices]
+    random.shuffle(shuffled_segments)
+
+    for i, idx in enumerate(indices):
+        # Internal shuffling of the nucleotides within the segment (based on paper description of 'shuffling')
+        # Note: The code you uploaded does internal shuffle: ''.join(random.sample(...))
+        segments[idx] = ''.join(random.sample(shuffled_segments[i], len(shuffled_segments[i])))
+
+    return ''.join(segments)
+
+
+def get_dog_data_with_negatives(dog_fasta_path, train_csv_path, negative_strategy='shuffled', genome_fasta_path=None):
+    """
+    1. Gets filtered Positive Dog sequences (Singletons).
+    2. Generates Negative sequences based on the strategy.
+    3. Returns a balanced DataFrame (True_label 0 and 1).
+    """
+    # 1. Get Positives (Reuse existing logic)
+    # We call the internal function (or paste the logic here) to get the clean positives
+    # Assuming get_dog_data_filtered returns a DF with 'seq' and 'True_label'=1
+    pos_df = get_dog_data_filtered(dog_fasta_path, train_csv_path)
+    pos_seqs = pos_df['seq'].tolist()
+
+    neg_seqs = []
+
+    print(f"Generating negatives using strategy: {negative_strategy}")
+
+    # 2. Generate Negatives
+    if negative_strategy == 'shuffled':
+        # Apply exchange_segments to each positive sequence
+        for seq in pos_seqs:
+            neg_seq = exchange_segments(seq, segment_length=24, num_exchanges=8)
+            neg_seqs.append(neg_seq)
+
+    elif negative_strategy == 'random':
+        if genome_fasta_path is None:
+            raise ValueError("genome_fasta_path is required for 'random' strategy")
+
+        print(f"Loading Dog Genome from {genome_fasta_path}...")
+        genome_dict = SeqIO.to_dict(SeqIO.parse(genome_fasta_path, "fasta"))
+
+        # Simple Random Logic:
+        # Pick random chromosome, random index, ensure valid letters.
+        # Ideally check distance from known positives, but for simplicity we sample randomly
+        # assuming collisions are rare in a whole genome.
+        target_count = len(pos_seqs)
+        chromosomes = list(genome_dict.keys())
+
+        while len(neg_seqs) < target_count:
+            chrom = random.choice(chromosomes)
+            seq_record = genome_dict[chrom]
+            seq_len = len(seq_record)
+
+            if seq_len < 650: continue
+
+            # Random start index
+            start = random.randint(0, seq_len - 601)
+            candidate = str(seq_record.seq[start:start+601]).upper()
+
+            # Filter 'N'
+            if 'N' not in candidate:
+                neg_seqs.append(candidate)
+
+    # 3. Combine
+    pos_df['True_label'] = 1
+    neg_df = pd.DataFrame({'seq': neg_seqs, 'organism': 'dog', 'True_label': 0})
+
+    combined_df = pd.concat([pos_df, neg_df], ignore_index=True)
+
+    # Shuffle the dataset
+    combined_df = combined_df.sample(frac=1).reset_index(drop=True)
+
+    print(f"Final Dog Dataset: {len(combined_df)} sequences ({len(pos_df)} Pos, {len(neg_df)} Neg)")
+    return combined_df
+
 
 def get_dog_data_filtered(dog_fasta_path, train_csv_path, cdhit_cmd="cd-hit-est"):
     """

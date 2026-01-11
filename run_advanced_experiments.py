@@ -229,38 +229,66 @@ def main():
     # EXPERIMENT 2: Dog External Validation
     # ------------------------------------------------------------------
     elif args.experiment == 'dog':
-        # 1. Get filtered Dog data
-        dog_df = data_utils.get_dog_data_filtered(DOG_FASTA, DATA_PATH)
+        # Parameters
+        # CHANGE THIS to 'random' if you have the genome file
+        strategy = 'shuffled'
+        # CHANGE THIS if using random strategy
+        genome_path = 'path/to/canFam3.fa' if strategy == 'random' else None
 
-        # 2. Load a Pretrained/Finetuned model (Human model for example)
-        # Assuming you want to test the BEST model (Non-overlapping)
+        # 1. Get Balanced Dog Data (Pos + Neg)
+        dog_df = data_utils.get_dog_data_with_negatives(
+            DOG_FASTA,
+            DATA_PATH,
+            negative_strategy=strategy,
+            genome_fasta_path=genome_path
+        )
+
+        # 2. Load Model & Tokenizer
         tokenizer = Tokenizer.from_file("tokenizers/kmer_non_overlapping_tokenizer.json")
-
-        # Load one of your saved models
         model_path = "finetune_models/Substitution_kmer_non_overlapping_human_finetuned"
+
         if not os.path.exists(model_path):
-            print(f"Error: Model not found at {model_path}. Run finetuning first.")
+            print(f"Error: Model not found at {model_path}")
             return
 
+        print(f"Loading model from {model_path}...")
         model = RobertaForSequenceClassification.from_pretrained(model_path)
         model.to(device)
         model.eval()
 
-        # 3. Predict on Dog
-        dataset = AdvancedDNADataset(dog_df['seq'].tolist(), tokenizer=tokenizer, overlap=False)
-        loader = DataLoader(dataset, batch_size=8)
+        # 3. Predict on Combined Data
+        # Pass labels=True_label so the dataset handles them
+        dataset = AdvancedDNADataset(
+            dog_df['seq'].tolist(),
+            labels=dog_df['True_label'].tolist(),
+            tokenizer=tokenizer,
+            overlap=False
+        )
+        loader = DataLoader(dataset, batch_size=8, shuffle=False)
 
-        preds = []
+        all_probs = []
+        all_labels = []
+
         with torch.no_grad():
             for batch in tqdm(loader, desc="Predicting Dog"):
                 input_ids = batch['input_ids'].to(device)
                 attention_mask = batch['attention_mask'].to(device)
-                outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-                probs = torch.softmax(outputs.logits, dim=1)[:, 1].cpu().numpy()
-                preds.extend(probs)
 
-        print(f"Predictions on {len(preds)} dog sequences completed.")
-        # Save results...
+                outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+                # Softmax to get probability of class 1 (Promoter)
+                probs = torch.softmax(outputs.logits, dim=1)[:, 1].cpu().numpy()
+
+                all_probs.extend(probs)
+                if 'labels' in batch:
+                    all_labels.extend(batch['labels'].cpu().numpy())
+
+        # 4. Calculate AUC
+        if len(set(all_labels)) > 1:
+            auc = roc_auc_score(all_labels, all_probs)
+            print(f"\nResults for Dog Validation ({strategy}):")
+            print(f"AUC: {auc:.4f}")
+        else:
+            print("Cannot calculate AUC: Only one class present in labels.")
 
     # ------------------------------------------------------------------
     # EXPERIMENT 3: No Pretrain
